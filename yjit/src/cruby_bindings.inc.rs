@@ -1137,6 +1137,7 @@ extern "C" {
     pub fn rb_obj_is_kind_of(obj: VALUE, klass: VALUE) -> VALUE;
     pub fn rb_obj_alloc(klass: VALUE) -> VALUE;
     pub fn rb_obj_frozen_p(obj: VALUE) -> VALUE;
+    pub fn rb_is_instance_id(id: ID) -> ::std::os::raw::c_int;
     pub fn rb_backref_get() -> VALUE;
     pub fn rb_range_new(beg: VALUE, end: VALUE, excl: ::std::os::raw::c_int) -> VALUE;
     pub fn rb_reg_nth_match(n: ::std::os::raw::c_int, md: VALUE) -> VALUE;
@@ -1169,8 +1170,15 @@ extern "C" {
         chilled: bool,
     ) -> VALUE;
     pub fn rb_vm_top_self() -> VALUE;
+    pub fn rb_vm_ivar_initialize(
+        ec: *mut rb_execution_context_struct,
+        obj: VALUE,
+        id: ID,
+        cache: u64,
+    ) -> VALUE;
     pub static mut rb_vm_insn_count: u64;
     pub fn rb_class_allocate_instance(klass: VALUE) -> VALUE;
+    pub fn rb_obj_ivar_set_unless_defined(obj: VALUE, iv: VALUE) -> VALUE;
     pub fn rb_obj_equal(obj1: VALUE, obj2: VALUE) -> VALUE;
     pub fn rb_reg_new_from_values(
         cnt: rb_len_t,
@@ -1188,6 +1196,7 @@ extern "C" {
     pub fn rb_shape_id_offset() -> i32;
     pub fn rb_obj_shape_id(obj: VALUE) -> shape_id_t;
     pub fn rb_shape_get_iv_index(shape_id: shape_id_t, id: ID, value: *mut attr_index_t) -> bool;
+    pub fn rb_shape_ivar_transition_cache(shape_id: shape_id_t, id: ID) -> u64;
     pub fn rb_shape_transition_add_ivar_no_warnings(
         shape_id: shape_id_t,
         id: ID,
