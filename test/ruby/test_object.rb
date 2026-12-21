@@ -342,6 +342,52 @@ class TestObject < Test::Unit::TestCase
     assert_not_send([o, :instance_variable_defined?, :@other])
   end
 
+  def test_instance_variable_set_unless_defined_call_cache
+    o = Class.new.new
+    o.instance_variable_set(:@a, false)
+    o.instance_variable_set(:@b, nil)
+    fetch = ->(name, &block) { o.instance_variable_set_unless_defined(name, &block) }
+
+    assert_raise(LocalJumpError) { fetch.call(:@a, &nil) }
+    assert_same(false, fetch.call(:@a) { flunk })
+    assert_same(false, fetch.call(:@a) { flunk })
+    assert_nil(fetch.call(:@b) { flunk })
+    assert_raise(LocalJumpError) { fetch.call(:@b) }
+    assert_raise(NameError) { fetch.call(:b) { flunk } }
+    o.remove_instance_variable(:@a)
+    assert_nil(fetch.call(:@b) { flunk })
+    assert_equal(42, fetch.call(:@a) { 42 })
+    assert_equal(42, fetch.call("@a") { flunk })
+  end
+
+  def test_instance_variable_set_unless_defined_after_yield
+    klass = Class.new
+    # Give every fresh instance a known transition for adding @value.
+    klass.new.instance_variable_set(:@value, true)
+    obj = klass.new
+    assert_equal(:early, obj.instance_variable_set_unless_defined(:@value) { break :early })
+    assert_raise(RuntimeError) { obj.instance_variable_set_unless_defined(:@value) { raise "failed" } }
+    assert_not_send([obj, :instance_variable_defined?, :@value])
+
+    assert_raise(FrozenError) do
+      obj.instance_variable_set_unless_defined(:@value) { obj.freeze }
+    end
+    assert_not_send([obj, :instance_variable_defined?, :@value])
+  end
+
+  def test_instance_variable_set_unless_defined_trace
+    o = Object.new
+    fetch = -> { o.instance_variable_set_unless_defined(:@value) { false } }
+    3.times { fetch.call }
+
+    events = []
+    trace = TracePoint.new(:c_call, :c_return) do |tp|
+      events << tp.event if tp.self.equal?(o) && tp.method_id == :instance_variable_set_unless_defined
+    end
+    trace.enable { fetch.call }
+    assert_equal([:c_call, :c_return], events)
+  end
+
   def test_instance_variable_defined
     o = Object.new
     o.instance_eval { @foo = :foo }

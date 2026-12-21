@@ -4013,6 +4013,22 @@ vm_method_cfunc_entry(const rb_callable_method_entry_t *me)
     return UNALIGNED_MEMBER_PTR(me->def, body.cfunc);
 }
 
+static inline VALUE
+vm_call_cfunc_return(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, const struct rb_callinfo *ci,
+                     const rb_callable_method_entry_t *me, VALUE recv, VALUE *stack_bottom, VALUE val)
+{
+    CHECK_CFP_CONSISTENCY("vm_call_cfunc");
+
+    rb_vm_pop_frame(ec);
+
+    VM_ASSERT(ec->cfp->sp == stack_bottom);
+
+    EXEC_EVENT_HOOK(ec, RUBY_EVENT_C_RETURN, recv, me->def->original_id, vm_ci_mid(ci), me->owner, val);
+    RUBY_DTRACE_CMETHOD_RETURN_HOOK(ec, me->owner, me->def->original_id);
+
+    return val;
+}
+
 static VALUE
 vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, struct rb_calling_info *calling,
                           int argc, VALUE *argv, VALUE *stack_bottom)
@@ -4047,16 +4063,7 @@ vm_call_cfunc_with_frame_(rb_execution_context_t *ec, rb_control_frame_t *reg_cf
     reg_cfp->sp = stack_bottom;
     val = (*cfunc->invoker)(recv, argc, argv, cfunc->func);
 
-    CHECK_CFP_CONSISTENCY("vm_call_cfunc");
-
-    rb_vm_pop_frame(ec);
-
-    VM_ASSERT(ec->cfp->sp == stack_bottom);
-
-    EXEC_EVENT_HOOK(ec, RUBY_EVENT_C_RETURN, recv, me->def->original_id, vm_ci_mid(ci), me->owner, val);
-    RUBY_DTRACE_CMETHOD_RETURN_HOOK(ec, me->owner, me->def->original_id);
-
-    return val;
+    return vm_call_cfunc_return(ec, reg_cfp, ci, me, recv, stack_bottom, val);
 }
 
 // Push a C method frame for a given cme. This is called when JIT code skipped
@@ -4122,6 +4129,73 @@ vm_call_cfunc_with_frame(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp
     return vm_call_cfunc_with_frame_(ec, reg_cfp, calling, argc, argv, stack_bottom);
 }
 
+// Keep the lookup, frame setup and yield out of the cached read.
+NOINLINE(static VALUE vm_call_ivar_set_unless_defined_slow(rb_execution_context_t *ec, rb_control_frame_t *cfp,
+                                                          struct rb_calling_info *calling, ID id, uint64_t key, bool known_missing));
+
+static VALUE
+vm_call_ivar_set_unless_defined_slow(rb_execution_context_t *ec, rb_control_frame_t *cfp,
+                                     struct rb_calling_info *calling, ID id, uint64_t key, bool known_missing)
+{
+    VALUE obj = calling->recv;
+    if (!known_missing) {
+        attr_index_t index;
+        bool found = rb_shape_get_iv_index(RBASIC_SHAPE_ID(obj), id, &index);
+        if (!found) index = ATTR_INDEX_NOT_SET;
+        vm_cc_attr_index_set(calling->cc, (key << ATTR_INDEX_T_NUM_BITS) | index);
+        if (found) {
+            cfp->sp -= 2;
+            return ROBJECT_FIELDS(obj)[index];
+        }
+    }
+
+    // Keep the normal frame for non-local exits and for tracing
+    // that may be enabled by the block.
+    const struct rb_callinfo *ci = calling->cd->ci;
+    const rb_callable_method_entry_t *me = vm_cc_cme(calling->cc);
+    VALUE *stack_bottom = cfp->sp - 2;
+    RB_DEBUG_COUNTER_INC(ccf_cfunc_with_frame);
+    vm_push_frame(ec, NULL, VM_FRAME_MAGIC_CFUNC | VM_FRAME_FLAG_CFRAME | VM_ENV_FLAG_LOCAL,
+                  obj, calling->block_handler, (VALUE)me, 0, cfp->sp, 0, 0);
+    cfp->sp = stack_bottom;
+    VALUE val = rb_vm_ivar_initialize(ec, obj, id, IVAR_CACHE_INIT);
+    return vm_call_cfunc_return(ec, cfp, ci, me, obj, stack_bottom, val);
+}
+
+static VALUE
+vm_call_ivar_set_unless_defined(rb_execution_context_t *ec, rb_control_frame_t *cfp, struct rb_calling_info *calling)
+{
+    // Only a hit can skip the C frame. Name conversion, tracing and a
+    // missing block require the regular method entry.
+    VM_ASSERT(calling->argc == 1);
+    VALUE name = cfp->sp[-1];
+    VALUE obj = calling->recv;
+    if (calling->block_handler != VM_BLOCK_HANDLER_NONE &&
+        STATIC_SYM_P(name) && is_instance_sym(name) && RB_TYPE_P(obj, T_OBJECT) &&
+        !ruby_vm_c_events_enabled && !RUBY_DTRACE_CMETHOD_ENTRY_ENABLED() &&
+        !RUBY_DTRACE_CMETHOD_RETURN_ENABLED()) {
+        shape_id_t shape_id = RBASIC_SHAPE_ID(obj);
+        if (!rb_shape_complex_p(shape_id)) {
+            ID id = STATIC_SYM2ID(name);
+            // Unlike an attr_reader, the ivar name can change at this call site.
+            // Keep its serial, the shape offset and the index in one cache entry.
+            STATIC_ASSERT(memoized_ivar_cache_size,
+                sizeof(rb_id_serial_t) * CHAR_BIT + SHAPE_ID_OFFSET_NUM_BITS + ATTR_INDEX_T_NUM_BITS <= 64);
+            uint64_t key = ((uint64_t)rb_id_to_serial(id) << SHAPE_ID_OFFSET_NUM_BITS) | RSHAPE_OFFSET(shape_id);
+            uint64_t cache = vm_cc_atomic_cache_read(calling->cc);
+            bool match = (cache >> ATTR_INDEX_T_NUM_BITS) == key;
+            attr_index_t index = (attr_index_t)cache;
+            if (LIKELY(match && index != ATTR_INDEX_NOT_SET)) {
+                cfp->sp -= 2;
+                return ROBJECT_FIELDS(obj)[index];
+            }
+
+            return vm_call_ivar_set_unless_defined_slow(ec, cfp, calling, id, key, match);
+        }
+    }
+    return vm_call_cfunc_with_frame(ec, cfp, calling);
+}
+
 static VALUE
 vm_call_cfunc_other(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, struct rb_calling_info *calling)
 {
@@ -4143,7 +4217,15 @@ vm_call_cfunc_other(rb_execution_context_t *ec, rb_control_frame_t *reg_cfp, str
         return vm_call_cfunc_with_frame_(ec, reg_cfp, calling, argc, argv, stack_bottom);
     }
     else {
-        CC_SET_FASTPATH(calling->cc, vm_call_cfunc_with_frame, !rb_splat_or_kwargs_p(ci) && !calling->kw_splat && !(vm_ci_flag(ci) & VM_CALL_FORWARDING));
+        if (!rb_splat_or_kwargs_p(ci) && !calling->kw_splat && !(vm_ci_flag(ci) & VM_CALL_FORWARDING)) {
+            vm_call_handler handler = vm_call_cfunc_with_frame;
+            // A forwarded block can change between calls. Check it in the handler.
+            if (calling->argc == 1 && check_cfunc(vm_cc_cme(calling->cc), rb_obj_ivar_set_unless_defined)) {
+                vm_cc_attr_index_set(calling->cc, IVAR_CACHE_INIT);
+                handler = vm_call_ivar_set_unless_defined;
+            }
+            CC_SET_FASTPATH(calling->cc, handler, TRUE);
+        }
 
         return vm_call_cfunc_with_frame(ec, reg_cfp, calling);
     }

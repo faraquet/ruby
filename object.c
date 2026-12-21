@@ -36,6 +36,7 @@
 #include "internal/st.h"
 #include "internal/symbol.h"
 #include "internal/variable.h"
+#include "internal/vm.h"
 #include "variable.h"
 #include "probes.h"
 #include "ruby/encoding.h"
@@ -44,6 +45,7 @@
 #include "ruby/assert.h"
 #include "builtin.h"
 #include "shape.h"
+#include "symbol.h"
 #include "yjit.h"
 
 /* Flags of RObject
@@ -3158,10 +3160,19 @@ rb_obj_ivar_set_m(VALUE obj, VALUE iv, VALUE val)
  *  Concurrent calls may execute the block more than once.
  */
 
-static VALUE
+VALUE
 rb_obj_ivar_set_unless_defined(VALUE obj, VALUE iv)
 {
     rb_need_block();
+    if (STATIC_SYM_P(iv) && is_instance_sym(iv) && RB_TYPE_P(obj, T_OBJECT) && !rb_obj_shape_complex_p(obj)) {
+        ID id = STATIC_SYM2ID(iv);
+        attr_index_t index;
+        if (rb_shape_get_iv_index(RBASIC_SHAPE_ID(obj), id, &index)) {
+            return ROBJECT_FIELDS(obj)[index];
+        }
+        return rb_vm_ivar_initialize(GET_EC(), obj, id, IVAR_CACHE_INIT);
+    }
+
     ID id = id_for_var(obj, iv, instance);
     if (id) {
         VALUE val = rb_ivar_lookup(obj, id, Qundef);
