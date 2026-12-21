@@ -3140,6 +3140,41 @@ rb_obj_ivar_set_m(VALUE obj, VALUE iv, VALUE val)
 
 /*
  *  call-seq:
+ *     obj.instance_variable_set_unless_defined(name) { ... } -> object
+ *
+ *  Returns the value of the instance variable named by +name+ if it is
+ *  already defined, even if its value is +nil+ or +false+.
+ *  Otherwise, calls the block with no arguments, sets the instance variable
+ *  to the block's result, and returns that result.
+ *
+ *  As with #instance_variable_set, +name+ is a symbol or string that
+ *  includes the leading <code>@</code>.
+ *
+ *     obj = Object.new
+ *     obj.instance_variable_set_unless_defined(:@ready) { false }  # => false
+ *     obj.instance_variable_set_unless_defined("@ready") { true }  # => false
+ *
+ *  A block is required even when the variable is already defined.
+ *  Concurrent calls may execute the block more than once.
+ */
+
+static VALUE
+rb_obj_ivar_set_unless_defined(VALUE obj, VALUE iv)
+{
+    rb_need_block();
+    ID id = id_for_var(obj, iv, instance);
+    if (id) {
+        VALUE val = rb_ivar_lookup(obj, id, Qundef);
+        if (!UNDEF_P(val)) return val;
+    }
+    else {
+        id = rb_intern_str(iv);
+    }
+    return rb_ivar_set(obj, id, rb_yield_values(0));
+}
+
+/*
+ *  call-seq:
  *     obj.instance_variable_defined?(symbol)    -> true or false
  *     obj.instance_variable_defined?(string)    -> true or false
  *
@@ -4387,6 +4422,8 @@ rb_f_loop_size(VALUE self, VALUE args, VALUE eobj)
  *    in +self+, or +nil+ if the instance variable is not set.
  *  - #instance_variable_set: Sets the value of the given instance variable in +self+
  *    to the given object.
+ *  - #instance_variable_set_unless_defined: Returns the instance variable's
+ *    value, initializing it from a block if it is undefined.
  *  - #instance_variables: Returns an array of the symbol names
  *    of the instance variables in +self+.
  *  - #remove_instance_variable: Removes the named instance variable from +self+.
@@ -4617,6 +4654,8 @@ InitVM_Object(void)
     rb_define_method(rb_mKernel, "instance_variables", rb_obj_instance_variables, 0); /* in variable.c */
     rb_define_method(rb_mKernel, "instance_variable_get", rb_obj_ivar_get, 1);
     rb_define_method(rb_mKernel, "instance_variable_set", rb_obj_ivar_set_m, 2);
+    rb_define_method(rb_mKernel, "instance_variable_set_unless_defined",
+                     rb_obj_ivar_set_unless_defined, 1);
     rb_define_method(rb_mKernel, "instance_variable_defined?", rb_obj_ivar_defined, 1);
     rb_define_method(rb_mKernel, "remove_instance_variable",
                      rb_obj_remove_instance_variable, 1); /* in variable.c */

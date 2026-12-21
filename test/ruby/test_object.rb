@@ -318,6 +318,30 @@ class TestObject < Test::Unit::TestCase
     assert_equal(1, n.count)
   end
 
+  def test_instance_variable_set_unless_defined
+    [Object.new, Class.new, ''].each do |o|
+      [false, nil, Object.new].each do |value|
+        assert_same(value, o.instance_variable_set_unless_defined(:@foo) { value })
+        assert_same(value, o.instance_variable_set_unless_defined("@foo") { flunk })
+        assert_same(value, o.remove_instance_variable(:@foo))
+      end
+    end
+  end
+
+  def test_instance_variable_set_unless_defined_name
+    o = Object.new
+    name = "@memo_#{o.object_id}"
+    n = ToStrCounter.new(name)
+    original = name.dup
+    o.instance_variable_set_unless_defined(n) do
+      name.replace("@other")
+      :value
+    end
+    assert_equal(1, n.count)
+    assert_equal(:value, o.instance_variable_get(original))
+    assert_not_send([o, :instance_variable_defined?, :@other])
+  end
+
   def test_instance_variable_defined
     o = Object.new
     o.instance_eval { @foo = :foo }
