@@ -78,6 +78,7 @@ VALUE rb_check_funcall_default(VALUE, ID, int, const VALUE *, VALUE);
 VALUE rb_check_funcall_basic_kw(VALUE, ID, VALUE, int, const VALUE*, int);
 VALUE rb_yield_1(VALUE val);
 VALUE rb_ec_yield(struct rb_execution_context_struct *ec, VALUE val);
+VALUE rb_vm_ivar_initialize(struct rb_execution_context_struct *ec, VALUE obj, ID id, uint64_t cache);
 VALUE rb_yield_force_blockarg(VALUE values);
 VALUE rb_lambda_call(VALUE obj, ID mid, int argc, const VALUE *argv,
                      rb_block_call_func_t bl_proc, int min_argc, int max_argc,

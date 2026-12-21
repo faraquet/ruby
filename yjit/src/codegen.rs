@@ -2927,6 +2927,52 @@ pub const CASE_WHEN_MAX_DEPTH: u16 = 256;
 
 pub const MAX_SPLAT_LENGTH: i32 = 127;
 
+// Guard the layout even when the variable is absent. A later call may see
+// the shape created by the first assignment.
+fn guarded_ivar_index(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    max_chain_depth: u16,
+    comptime_receiver: VALUE,
+    ivar_name: ID,
+    recv: Opnd,
+    recv_opnd: YARVOpnd,
+) -> Option<usize> {
+    // Guard heap object (recv_opnd must be used before stack_pop)
+    guard_object_is_heap(asm, recv, recv_opnd, Counter::getivar_not_heap);
+
+    let expected_shape = comptime_receiver.shape_id_of();
+    let shape_id_offset = unsafe { rb_shape_id_offset() };
+    let shape_opnd = Opnd::mem(SHAPE_ID_NUM_BITS as u8, recv, shape_id_offset);
+
+    asm_comment!(asm, "guard shape");
+    asm.cmp(shape_opnd, Opnd::UImm(expected_shape as u64));
+    jit_chain_guard(
+        JCC_JNE,
+        jit,
+        asm,
+        max_chain_depth,
+        Counter::getivar_megamorphic,
+    );
+
+    let mut index: attr_index_t = 0;
+    if unsafe { rb_shape_get_iv_index(expected_shape, ivar_name, &mut index) } {
+        Some(index as usize)
+    } else {
+        None
+    }
+}
+
+// See ROBJECT_FIELDS() in shape.h.
+fn object_ivar_opnd(asm: &mut Assembler, comptime_receiver: VALUE, recv: Opnd, index: usize) -> Opnd {
+    let fields = if comptime_receiver.embedded_p() {
+        recv
+    } else {
+        asm.load(Opnd::mem(64, recv, ROBJECT_OFFSET_AS_HEAP_FIELDS as i32))
+    };
+    Opnd::mem(64, fields, ROBJECT_OFFSET_AS_ARY as i32 + (index * SIZEOF_VALUE) as i32)
+}
+
 // Codegen for getting an instance variable.
 // Preconditions:
 //   - receiver has the same class as CLASS_OF(comptime_receiver)
@@ -2979,32 +3025,7 @@ fn gen_get_ivar(
         return Some(EndBlock);
     }
 
-    let ivar_index = unsafe {
-        let shape_id = comptime_receiver.shape_id_of();
-        let mut ivar_index: attr_index_t = 0;
-        if rb_shape_get_iv_index(shape_id, ivar_name, &mut ivar_index) {
-            Some(ivar_index as usize)
-        } else {
-            None
-        }
-    };
-
-    // Guard heap object (recv_opnd must be used before stack_pop)
-    guard_object_is_heap(asm, recv, recv_opnd, Counter::getivar_not_heap);
-
-    let expected_shape = unsafe { rb_obj_shape_id(comptime_receiver) };
-    let shape_id_offset = unsafe { rb_shape_id_offset() };
-    let shape_opnd = Opnd::mem(SHAPE_ID_NUM_BITS as u8, recv, shape_id_offset);
-
-    asm_comment!(asm, "guard shape");
-    asm.cmp(shape_opnd, Opnd::UImm(expected_shape as u64));
-    jit_chain_guard(
-        JCC_JNE,
-        jit,
-        asm,
-        max_chain_depth,
-        Counter::getivar_megamorphic,
-    );
+    let ivar_index = guarded_ivar_index(jit, asm, max_chain_depth, comptime_receiver, ivar_name, recv, recv_opnd);
 
     // Pop receiver if it's on the temp stack
     if recv_opnd != SelfOpnd {
@@ -3021,21 +3042,7 @@ fn gen_get_ivar(
         }
         Some(ivar_index) => {
             let ivar_opnd = if receiver_t_object {
-                let offs = ROBJECT_OFFSET_AS_ARY as i32 + (ivar_index * SIZEOF_VALUE) as i32;
-
-                // See ROBJECT_FIELDS() from include/ruby/internal/core/robject.h
-                if comptime_receiver.embedded_p() {
-                   // Load the variable
-                   Opnd::mem(64, recv, offs)
-                } else {
-                   // Compile time value is *not* embedded.
-
-                   // Get the T_IMEMO/fields
-                   let tbl_opnd = asm.load(Opnd::mem(64, recv, ROBJECT_OFFSET_AS_HEAP_FIELDS as i32));
-
-                   // Read the ivar from the T_IMEMO/fields
-                   Opnd::mem(64, tbl_opnd, offs)
-               }
+                object_ivar_opnd(asm, comptime_receiver, recv, ivar_index)
             } else {
                 asm_comment!(asm, "call rb_ivar_get_at()");
 
@@ -6468,6 +6475,55 @@ fn jit_rb_hash_empty_p(
     true
 }
 
+enum MemoizedIvar {
+    Hit,
+    Initialize(ID, u64),
+}
+
+fn jit_obj_ivar_set_unless_defined(
+    jit: &mut JITState,
+    asm: &mut Assembler,
+    block: Option<BlockHandler>,
+    argc: i32,
+    known_recv_class: Option<VALUE>,
+) -> Option<MemoizedIvar> {
+    // The method requires a block even on a hit. Forwarded blocks can be absent.
+    if argc != 1 || !matches!(block, Some(BlockHandler::BlockISeq(_)))
+        || known_recv_class.is_none()
+    {
+        return None;
+    }
+
+    let receiver = jit.peek_at_stack(&asm.ctx, 1);
+    let name = jit.peek_at_stack(&asm.ctx, 0);
+    if !unsafe { RB_TYPE_P(receiver, RUBY_T_OBJECT) } || receiver.shape_complex() || !name.static_sym_p() {
+        return None;
+    }
+    let id = unsafe { rb_sym2id(name) };
+    if unsafe { rb_is_instance_id(id) } == 0 {
+        return None;
+    }
+
+    // The same call site can pass different names for the same object shape.
+    asm.cmp(asm.stack_opnd(0), name.into());
+    jit_chain_guard(JCC_JNE, jit, asm, SEND_MAX_DEPTH, Counter::getivar_megamorphic);
+
+    let recv = asm.load(asm.stack_opnd(1));
+    let index = match guarded_ivar_index(jit, asm, SEND_MAX_DEPTH, receiver, id, recv, StackOpnd(1)) {
+        Some(index) => index,
+        None => {
+            let cache = unsafe { rb_shape_ivar_transition_cache(receiver.shape_id_of(), id) };
+            return Some(MemoizedIvar::Initialize(id, cache));
+        }
+    };
+
+    let value = object_ivar_opnd(asm, receiver, recv, index);
+    asm.stack_pop(2);
+    let result = asm.stack_push(Type::Unknown);
+    asm.mov(result, value);
+    Some(MemoizedIvar::Hit)
+}
+
 fn jit_obj_respond_to(
     jit: &mut JITState,
     asm: &mut Assembler,
@@ -6963,6 +7019,9 @@ fn gen_send_cfunc(
     // Increment total cfunc send count
     gen_counter_incr(jit, asm, Counter::num_send_cfunc);
 
+    let mut ivar_init = None;
+    let mut func = unsafe { get_mct_func(cfunc) };
+
     // Delegate to codegen for C methods if we have it and the callsite is simple enough.
     if kw_arg.is_null() &&
             !kw_splat &&
@@ -6971,25 +7030,34 @@ fn gen_send_cfunc(
             flags & VM_CALL_ARGS_BLOCKARG == 0 &&
             (cfunc_argc == -1 || argc == cfunc_argc) {
         let expected_stack_after = asm.ctx.get_stack_size() as i32 - argc;
-        if let Some(known_cfunc_codegen) = lookup_cfunc_codegen(unsafe { (*cme).def }) {
+        let inlined = if func == rb_obj_ivar_set_unless_defined as *mut c_void {
+            match jit_obj_ivar_set_unless_defined(jit, asm, block, argc, recv_known_class) {
+                Some(MemoizedIvar::Hit) => true,
+                Some(MemoizedIvar::Initialize(id, cache)) => {
+                    ivar_init = Some((id, cache));
+                    false
+                }
+                None => false,
+            }
+        } else if let Some(known_cfunc_codegen) = lookup_cfunc_codegen(unsafe { (*cme).def }) {
             // We don't push a frame for specialized cfunc codegen, so the generated code must be leaf.
             // However, the interpreter doesn't push a frame on opt_* instruction either, so we allow
             // non-sendish instructions to break this rule as an exception.
-            let cfunc_codegen = if jit.is_sendish() {
+            if jit.is_sendish() {
                 asm.with_leaf_ccall(|asm|
                     perf_call!("gen_send_cfunc: ", known_cfunc_codegen(jit, asm, ci, cme, block, argc, recv_known_class))
                 )
             } else {
                 perf_call!("gen_send_cfunc: ", known_cfunc_codegen(jit, asm, ci, cme, block, argc, recv_known_class))
-            };
-
-            if cfunc_codegen {
-                assert_eq!(expected_stack_after, asm.ctx.get_stack_size() as i32);
-                gen_counter_incr(jit, asm, Counter::num_send_cfunc_inline);
-                // cfunc codegen generated code. Terminate the block so
-                // there isn't multiple calls in the same block.
-                return jump_to_next_insn(jit, asm);
             }
+        } else {
+            false
+        };
+        if inlined {
+            assert_eq!(expected_stack_after, asm.ctx.get_stack_size() as i32);
+            gen_counter_incr(jit, asm, Counter::num_send_cfunc_inline);
+            // Terminate the block to avoid multiple calls in the same block.
+            return jump_to_next_insn(jit, asm);
         }
     }
 
@@ -7186,8 +7254,13 @@ fn gen_send_cfunc(
     // have to set cfp->sp below them for full_cfunc_return() invalidation.
     gen_save_sp_with_offset(asm, -(argc + 1) as i8);
 
+    let args = if let Some((id, cache)) = ivar_init {
+        // Keep the normal C frame for the yield, including non-local exits and tracing.
+        func = rb_vm_ivar_initialize as *mut c_void;
+        vec![EC, asm.stack_opnd(1), id.into(), cache.into()]
+    }
     // Non-variadic method
-    let args = if cfunc_argc >= 0 {
+    else if cfunc_argc >= 0 {
         // Copy the arguments from the stack to the C argument registers
         // self is the 0th argument and is at index argc from the stack top
         (0..=passed_argc).map(|i|
@@ -7234,7 +7307,7 @@ fn gen_send_cfunc(
     // cfunc comes from compile-time cme->def, which we assume to be stable.
     // Invalidation logic is in yjit_method_lookup_change()
     asm_comment!(asm, "call C function");
-    let ret = asm.ccall(unsafe { get_mct_func(cfunc) }.cast(), args);
+    let ret = asm.ccall(func.cast(), args);
     asm.stack_pop((argc + 1).try_into().unwrap()); // Pop arguments after ccall to use registers for passing them.
 
     // Record code position for TracePoint patching. See full_cfunc_return().

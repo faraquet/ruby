@@ -179,6 +179,9 @@ Note: We're only listing outstanding class updates.
       This makes it easier to autoload constants from files in the same
       directory without hardcoding absolute paths or manipulating `$LOAD_PATH`.
       [[Feature #15330]]
+    * `Kernel#instance_variable_set_unless_defined` is added. It returns
+      the existing value of an instance variable, including `nil` or `false`,
+      or initializes it with the result of a block. [[Feature #17316]]
 
 * MatchData
 
@@ -1043,6 +1046,7 @@ A lot of work has gone into making Ractors more stable, performant, and usable. 
 [Feature #14177]: https://bugs.ruby-lang.org/issues/14177
 [Feature #15330]: https://bugs.ruby-lang.org/issues/15330
 [Feature #17056]: https://bugs.ruby-lang.org/issues/17056
+[Feature #17316]: https://bugs.ruby-lang.org/issues/17316
 [Feature #17548]: https://bugs.ruby-lang.org/issues/17548
 [Feature #17593]: https://bugs.ruby-lang.org/issues/17593
 [Feature #17944]: https://bugs.ruby-lang.org/issues/17944

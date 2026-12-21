@@ -903,6 +903,19 @@ rb_obj_shape_transition_remove_ivar(VALUE obj, ID id, shape_id_t *removed_shape_
     return original_shape_id;
 }
 
+// Look up an existing edge without creating a shape before a block runs.
+uint64_t
+rb_shape_ivar_transition_cache(shape_id_t shape_id, ID id)
+{
+    RUBY_ASSERT(!rb_shape_complex_p(shape_id));
+    bool created;
+    rb_shape_t *child = get_next_shape_internal(RSHAPE(shape_id), rb_id_to_serial(id), SHAPE_IVAR, &created, false);
+    if (!child) return IVAR_CACHE_INIT;
+    RUBY_ASSERT(child->type == SHAPE_IVAR);
+    shape_id_t dest = SHAPE_OFFSET(child);
+    return rb_setivar_cache_pack(RSHAPE_OFFSET(shape_id), dest, RSHAPE_INDEX(dest));
+}
+
 shape_id_t
 rb_obj_shape_transition_add_ivar(VALUE obj, ID id)
 {

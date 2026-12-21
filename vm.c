@@ -2146,6 +2146,38 @@ vm_yield(rb_execution_context_t *ec, int argc, const VALUE *argv, int kw_splat)
     return vm_yield_with_cref(ec, argc, argv, kw_splat, NULL, FALSE);
 }
 
+// The caller has checked the name, block and absence of the ivar on a
+// non-complex T_OBJECT and pushed the C frame.
+VALUE
+rb_vm_ivar_initialize(rb_execution_context_t *ec, VALUE obj, ID id, uint64_t cache)
+{
+#if OPT_IC_FOR_IVAR
+    // The transition may have become available since the call was compiled.
+    if (cache == IVAR_CACHE_INIT) {
+        cache = rb_shape_ivar_transition_cache(RBASIC_SHAPE_ID(obj), id);
+    }
+#endif
+    VALUE handler = VM_ENV_BLOCK_HANDLER(ec->cfp->ep);
+    VM_ASSERT(handler != VM_BLOCK_HANDLER_NONE);
+    VALUE val;
+    if (LIKELY(VM_BH_ISEQ_BLOCK_P(handler))) {
+        const struct rb_captured_block *captured = VM_BH_TO_ISEQ_BLOCK(handler);
+        val = invoke_iseq_block_from_c(ec, captured, captured->self, 0, NULL, RB_NO_KEYWORDS,
+                                       VM_BLOCK_HANDLER_NONE, NULL, FALSE, NULL);
+    }
+    else {
+        val = invoke_block_from_c_bh(ec, handler, 0, NULL, RB_NO_KEYWORDS,
+                                     VM_BLOCK_HANDLER_NONE, NULL, FALSE, FALSE);
+    }
+
+#if OPT_IC_FOR_IVAR
+    // The block may have changed the layout, set this ivar, or frozen obj.
+    // Use the same post-yield checks and write barrier as setinstancevariable.
+    if (!UNDEF_P(vm_setivar(obj, val, rb_setivar_cache_unpack(cache)))) return val;
+#endif
+    return rb_ivar_set(obj, id, val);
+}
+
 static VALUE
 vm_yield_with_block(rb_execution_context_t *ec, int argc, const VALUE *argv, VALUE block_handler, int kw_splat)
 {

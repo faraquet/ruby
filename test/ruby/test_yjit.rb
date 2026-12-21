@@ -999,6 +999,64 @@ class TestYJIT < Test::Unit::TestCase
     RUBY
   end
 
+  def test_instance_variable_set_unless_defined
+    assert_compiles(<<~'RUBY', insns: [:send], result: [false, false, nil, false, nil, 42, 42])
+      class Memo
+        def fetch(name, value)
+          instance_variable_set_unless_defined(name) { value }
+        end
+      end
+
+      obj = Memo.new
+      values = [obj.fetch(:@a, false), obj.fetch(:@a, 1), obj.fetch(:@b, nil)]
+      # Same shape, different names.
+      values << obj.fetch(:@a, 2) << obj.fetch(:@b, 3)
+      obj.remove_instance_variable(:@a)
+      values << obj.fetch(:@a, 42) << obj.fetch(:@a, 4)
+      values
+    RUBY
+  end
+
+  def test_instance_variable_set_unless_defined_inlines_cached_reads
+    stats = assert_compiles(<<~'RUBY', insns: [:send], result: false)
+      obj = Object.new
+      obj.instance_variable_set(:@value, false)
+      value = nil
+      i = 0
+      while i < 100
+        value = obj.instance_variable_set_unless_defined(:@value) { raise "unexpected yield" }
+        i += 1
+      end
+      value
+    RUBY
+
+    # A generic C call also compiles the send. Each cached read should be inlined.
+    assert_operator stats[:num_send_cfunc_inline], :>=, 100 if stats[:all_stats]
+  end
+
+  def test_instance_variable_set_unless_defined_shape_change
+    assert_compiles(<<~'RUBY', insns: [:send], result: [false, 1, false, nil, true])
+      class Memo
+        attr_reader :other, :value
+
+        def fetch(change)
+          instance_variable_set_unless_defined(:@value) do
+            if change
+              @other = 1
+              @value = :temporary
+              false
+            end
+          end
+        end
+      end
+
+      Memo.new.instance_variable_set(:@value, true)
+      a = Memo.new
+      b = Memo.new
+      [a.fetch(true), a.other, a.value, b.fetch(false), b.instance_variable_defined?(:@value)]
+    RUBY
+  end
+
   def test_super_iseq
     assert_compiles(<<~'RUBY', insns: %i[invokesuper opt_plus opt_mult], result: 15)
       class A
